@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scapecontrol"
+version = "0.1.0"
+description = "Python control of the ASI SCAPE microscope through Micro-Manager 2.0 and pycromanager"
+requires-python = ">=3.10"
+dependencies = ["numpy", "tifffile", "pycromanager"]
+
+[project.optional-dependencies]
+notebooks = ["matplotlib", "ipykernel"]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["scapecontrol"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

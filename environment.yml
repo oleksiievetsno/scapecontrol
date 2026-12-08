@@ -1,0 +1,20 @@
+# Create once (Miniforge Prompt, in this folder):
+#   conda env create -f environment.yml
+# Versions are pinned to the set tested on 2026-12-08. pycromanager has to match the
+# Micro-Manager 2.0 nightly in use (2.0.3 20261014): update the two together.
+name: scapecontrol
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  # OpenBLAS, not MKL: MKL loads DLLs at runtime and crashes numpy when the
+  # environment's python is started without "conda activate" (as some kernels are)
+  - libblas=*=*openblas
+  - numpy=2.4.6
+  - tifffile=2026.3.3
+  - matplotlib=3.11.2
+  - ipykernel=7.4.0
+  - pytest=9.2.0
+  - pip
+  - pip:
+      - pycromanager==1.0.2

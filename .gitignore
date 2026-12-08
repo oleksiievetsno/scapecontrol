@@ -1,6 +1,9 @@
 __pycache__/
 *.pyc
 *.pyo
+*.egg-info/
+.ipynb_checkpoints/
+.pytest_cache/
 .DS_Store
 # microscopy data — keep code, not raw images
 *.tiff
@@ -8,3 +11,4 @@ __pycache__/
 *.nd2
 *.zarr/
 acquisitions/
+data/
