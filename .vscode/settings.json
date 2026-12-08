@@ -1,0 +1,6 @@
+{
+    // The conda environment for this project (see environment.yml). VS Code uses it for the
+    // notebooks when this folder is opened with File > Open Folder.
+    "python.defaultInterpreterPath": "D:\\miniforge3\\envs\\scapecontrol\\python.exe",
+    "jupyter.notebookFileRoot": "${fileDirname}"
+}

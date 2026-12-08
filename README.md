@@ -18,6 +18,8 @@ Step 1, available now: a tiled transmitted-light overview with the Thorlabs came
 | `scapecontrol/overview.py` | Camera-to-stage calibration, tile grid, acquisition, mosaic |
 | `notebooks/01_transmitted_overview.ipynb` | Step 1, cell by cell |
 | `calibration/` | Camera calibrations written by the notebook |
+| `data/` | Overviews, one subfolder per run (not in git) |
+| `.vscode/settings.json` | Makes VS Code use the `scapecontrol` environment for this folder |
 | `tests/` | Offline tests against a simulated microscope (no hardware) |
 
 ### Files from the pilot system
@@ -38,10 +40,17 @@ Miniforge Prompt, in this folder:
 conda env create -f environment.yml
 ```
 
-In VS Code, open the notebook, click **Select Kernel** › **Python Environments** › `scapecontrol`
-(or enter the interpreter path `D:\miniforge3\envs\scapecontrol\python.exe`). The notebook imports
-the package from the folder above it, so nothing needs installing. To use `scapecontrol` from
-other folders, run `pip install -e .` in this folder (once its location is final).
+Register the environment as a Jupyter kernel, once per Windows account:
+
+```
+D:\miniforge3\envs\scapecontrol\python.exe -m ipykernel install --user --name scapecontrol --display-name "Python (scapecontrol)"
+```
+
+Then open this folder in VS Code (*File › Open Folder*). `.vscode/settings.json` makes the
+`scapecontrol` environment the folder's Python, and the notebook asks for the
+**Python (scapecontrol)** kernel, so VS Code picks it by itself; if it still asks, choose it once.
+The notebook imports the package from the folder above it, so nothing needs installing. To use
+`scapecontrol` from other folders, run `pip install -e .` in this folder.
 
 ## Micro-Manager 2.0
 
@@ -94,7 +103,7 @@ fix is a corrected `OmicronxXDevices64.dll` from Omicron.
    config lines that keep it after a restart.
 4. Plan the grid (nothing moves).
 5. Acquire: snake scan around the current position. The stage returns to its start position at the
-   end, even after an error. Output folder `<date_time>_overview/`: `tiles/*.tif`, `mosaic.tif`
+   end, even after an error. Output folder `data/<date_time>_overview/`: `tiles/*.tif`, `mosaic.tif`
    (ImageJ pixel size) and `overview.json` (stage position of every tile, calibration, geometry).
 6. `ov.mosaic_to_stage(x_px, y_px)` gives the stage position that brings a mosaic point to the
    camera centre. This is the starting point for picking SCAPE positions.
