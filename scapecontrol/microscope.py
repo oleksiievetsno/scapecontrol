@@ -53,24 +53,51 @@ def lasers_off(core) -> None:
     core.set_property(dev.PLOGIC, "OutputChannel", dev.PLOGIC_ALL_OFF)
 
 
-def use_transmitted_light(core, exposure_ms: float = 20.0, led_intensity: int = 20) -> None:
+def use_transmitted_light(core, exposure_ms: float = 20.0, led_intensity: int = 20,
+                          crop_y_px: int = 0, crop_x_px: int = 0) -> tuple[int, int]:
     """Thorlabs camera with the white LED as shutter; lasers off.
 
     Applies the Camera preset "TransmittedCam" (camera, and the white LED as
     shutter; the filter slider stays at SCAPE, the light path the Thorlabs camera
-    shares with the PVCAM cameras), sets the LED intensity and the exposure, and
-    turns autoshutter on so the LED is lit only while the camera exposes.
+    shares with the PVCAM cameras), crops the camera (see crop_camera), sets the
+    LED intensity and the exposure, and turns autoshutter on so the LED is lit
+    only while the camera exposes. Returns the image size (width, height).
     """
     if not 0 <= led_intensity <= 100:
         raise ValueError("led_intensity is a percentage, 0-100")
+    if core.is_sequence_running():
+        raise RuntimeError("Stop Live in Micro-Manager first.")
     lasers_off(core)
     core.set_config(dev.CAMERA_GROUP, dev.TRANSMITTED_PRESET)
     core.wait_for_config(dev.CAMERA_GROUP, dev.TRANSMITTED_PRESET)
     core.wait_for_device(dev.FILTER_SLIDER)
+    size = crop_camera(core, crop_y_px, crop_x_px)
     core.set_property(dev.LED_WHITE, dev.LED_INTENSITY, str(int(led_intensity)))
     core.set_exposure(dev.TRANSMITTED_CAMERA, float(exposure_ms))
     core.set_auto_shutter(True)
-    log.info("Transmitted light: %s, LED %d%%, %.1f ms", dev.TRANSMITTED_CAMERA, led_intensity, exposure_ms)
+    log.info("Transmitted light: %s %dx%d px, LED %d%%, %.1f ms",
+             dev.TRANSMITTED_CAMERA, *size, led_intensity, exposure_ms)
+    return size
+
+
+def crop_camera(core, crop_y_px: int = 0, crop_x_px: int = 0) -> tuple[int, int]:
+    """Camera ROI on the current camera: drop crop_y_px rows at the top AND at the
+    bottom, and crop_x_px columns at the left AND at the right (current binning).
+
+    0 and 0 restores the full frame. The camera may round the ROI; the size it
+    actually uses is returned as (width, height) and logged.
+    """
+    if crop_y_px < 0 or crop_x_px < 0:
+        raise ValueError("crop sizes must be >= 0")
+    core.clear_roi()
+    full_w, full_h = int(core.get_image_width()), int(core.get_image_height())
+    if 2 * crop_x_px >= full_w or 2 * crop_y_px >= full_h:
+        raise ValueError(f"Cannot crop {crop_x_px}/{crop_y_px} px from each side of a {full_w}x{full_h} image")
+    if crop_x_px or crop_y_px:
+        core.set_roi(int(crop_x_px), int(crop_y_px), full_w - 2 * int(crop_x_px), full_h - 2 * int(crop_y_px))
+    w, h = int(core.get_image_width()), int(core.get_image_height())
+    log.info("%s: full frame %dx%d px, cropped to %dx%d px", core.get_camera_device(), full_w, full_h, w, h)
+    return w, h
 
 
 def pix_to_array(pix, height: int, width: int) -> np.ndarray:

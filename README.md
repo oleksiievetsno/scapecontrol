@@ -85,10 +85,13 @@ fix is a corrected `OmicronxXDevices64.dll` from Omicron.
 `notebooks/01_transmitted_overview.ipynb`:
 
 1. Connect and check the loaded config.
-2. Switch to transmitted light (lasers off) and snap once to set exposure and LED.
-3. Calibrate the camera against the stage (once per objective/ROI/binning). Two small stage moves
-   and image registration give the pixel size and how the camera is turned or mirrored. The
-   mosaic is placed from that, with nothing assumed about the camera mounting.
+2. Switch to transmitted light (lasers off), crop the camera (default: 150 px removed at the top
+   and at the bottom) and snap once to set exposure and LED.
+3. Calibrate the camera against the stage (once per objective/binning; a different crop is fine).
+   Stage moves and image registration measure the pixel size, so it does not have to be known,
+   and how the camera is turned or mirrored. The mosaic is placed from that, with nothing assumed
+   about the camera mounting. Micro-Manager gets the pixel size too, and the notebook prints the
+   config lines that keep it after a restart.
 4. Plan the grid (nothing moves).
 5. Acquire: snake scan around the current position. The stage returns to its start position at the
    end, even after an error. Output folder `<date_time>_overview/`: `tiles/*.tif`, `mosaic.tif`

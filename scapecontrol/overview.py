@@ -26,7 +26,7 @@ from pathlib import Path
 import numpy as np
 import tifffile
 
-from .microscope import get_xy, move_xy, snap
+from .microscope import as_list, get_xy, move_xy, snap
 
 log = logging.getLogger(__name__)
 
@@ -140,9 +140,21 @@ def measure_shift(a: np.ndarray, b: np.ndarray, exclude_radius: float = 3.0,
 
 # ---------------------------------------------------------------------- calibration
 
+def binning_factor(binning) -> int:
+    """1 for "1" or "1x1", 2 for "2" or "2x2", and so on."""
+    try:
+        return int(str(binning).lower().split("x")[0])
+    except ValueError:
+        return 1
+
+
 @dataclass
 class CameraCalibration:
-    """Image shift per stage move for one camera at one ROI/binning (see module docstring)."""
+    """Image shift per stage move for one camera at one binning (see module docstring).
+
+    width/height record the image size at calibration time. A later crop (ROI)
+    does not change K, so the calibration stays valid; a binning change does not.
+    """
 
     camera: str
     k_px_per_um: list  # [[Kxx, Kxy], [Kyx, Kyy]]
@@ -175,12 +187,8 @@ class CameraCalibration:
 
     def cfg_lines(self) -> str:
         """Pixel-size lines for configs/SCAPE_mm2p0_v1.cfg (value converted to binning 1)."""
-        try:
-            b = int(str(self.binning).split("x")[0])
-        except ValueError:
-            b = 1
         return ("ConfigPixelSize,ResTransmitted,Core,Camera,TransmittedCam\n"
-                f"PixelSize_um,ResTransmitted,{self.pixel_size_um / b:.4f}")
+                f"PixelSize_um,ResTransmitted,{self.pixel_size_um / binning_factor(self.binning):.4f}")
 
     def save(self, path) -> Path:
         path = Path(path)
@@ -216,41 +224,64 @@ def _binning(core, camera) -> str:
         return "1"
 
 
+def _measure_move(core, ref, x0, y0, d_um, axis, settle_s):
+    """Image shift (dx, dy, quality) after moving the stage d_um along "X" or "Y"; returns to (x0, y0)."""
+    dx_um, dy_um = (d_um, 0.0) if axis == "X" else (0.0, d_um)
+    move_xy(core, x0 + dx_um, y0 + dy_um, settle_s)
+    try:
+        sx, sy, q = measure_shift(ref, snap(core))
+    finally:
+        move_xy(core, x0, y0, settle_s)
+    log.info("stage +%s %.1f um -> image shift (%.1f, %.1f) px, quality %.1f", axis, d_um, sx, sy, q)
+    return sx, sy, q
+
+
+def _rough_pixel_size(core, ref, x0, y0, settle_s, min_quality, trial_steps=(5.0, 25.0, 125.0)):
+    """Pixel size from the smallest X move that shifts the image by at least 8 px."""
+    for d in trial_steps:
+        sx, sy, q = _measure_move(core, ref, x0, y0, d, "X", settle_s)
+        if q >= min_quality and math.hypot(sx, sy) >= 8:
+            return d / math.hypot(sx, sy)
+    raise RuntimeError(f"The image did not follow X stage moves of up to {trial_steps[-1]:.0f} um. "
+                       "Focus on a region with structure (not empty glass) and check the exposure.")
+
+
 def calibrate_camera(core, step_um: float | None = None, settle_s: float = 0.3,
-                     min_quality: float = 8.0) -> CameraCalibration:
+                     min_quality: float = 8.0, fov_fraction: float = 0.15) -> CameraCalibration:
     """Measure K for the current camera by moving the stage +X and +Y by step_um.
 
-    Needs a focused field with some texture. The stage returns to its start
-    position afterwards. step_um defaults to 15% of the field of view if
-    Micro-Manager knows the pixel size, else 20 um; keep it below ~30% of the
-    field of view.
+    Needs a focused field with some structure. The stage returns to its start
+    position afterwards. The pixel size does not have to be known: by default
+    step_um is fov_fraction of the field of view, using Micro-Manager's pixel
+    size or, when that is unknown, a rough one from a first small test move
+    (5 um, then 25 and 125 um, until the image moves by at least 8 px).
     """
     camera = core.get_camera_device()
-    if step_um is None:
-        px = float(core.get_pixel_size_um())
-        step_um = 0.15 * px * min(core.get_image_width(), core.get_image_height()) if px > 0 else 20.0
     x0, y0 = get_xy(core)
-    shifts, quality = [], []
+    cols, quality = [], []
     try:
         ref = snap(core)
         h, w = ref.shape[:2]
-        for axis, (dx_um, dy_um) in zip("XY", ((step_um, 0.0), (0.0, step_um))):
-            move_xy(core, x0 + dx_um, y0 + dy_um, settle_s)
-            sx, sy, q = measure_shift(ref, snap(core))
-            log.info("stage +%s %.1f um -> image shift (%.1f, %.1f) px, quality %.1f", axis, step_um, sx, sy, q)
+        if step_um is None:
+            px = float(core.get_pixel_size_um())
+            if px <= 0:
+                px = _rough_pixel_size(core, ref, x0, y0, settle_s, min_quality)
+                log.info("rough pixel size %.4f um", px)
+            step_um = fov_fraction * px * min(w, h)
+        for axis in "XY":
+            sx, sy, q = _measure_move(core, ref, x0, y0, step_um, axis, settle_s)
             if q < min_quality:
                 raise RuntimeError(
                     f"Weak correlation for the {axis} move (quality {q:.1f} < {min_quality}). "
-                    "Focus on a textured region, check exposure, or change step_um.")
+                    "Focus on a region with structure, check exposure, or change step_um.")
             if math.hypot(sx, sy) < 3:
                 raise RuntimeError(f"The image did not follow the {axis} stage move. Is the stage moving?")
-            shifts.append((sx / step_um, sy / step_um))
+            cols.append((sx / step_um, sy / step_um))
             quality.append(round(q, 1))
-            move_xy(core, x0, y0, settle_s)
     finally:
         move_xy(core, x0, y0, settle_s)
 
-    K = np.array([[shifts[0][0], shifts[1][0]], [shifts[0][1], shifts[1][1]]])
+    K = np.array(cols).T  # column j = image shift (px) per um of stage axis j
     n0, n1 = np.linalg.norm(K, axis=0)
     cos = abs(K[:, 0] @ K[:, 1]) / (n0 * n1)
     if abs(n0 - n1) / max(n0, n1) > 0.05 or cos > 0.05:
@@ -265,6 +296,20 @@ def calibrate_camera(core, step_um: float | None = None, settle_s: float = 0.3,
     return cal
 
 
+def apply_pixel_size(core, cal: CameraCalibration, preset: str = "ResTransmitted") -> float:
+    """Give the running Micro-Manager the measured pixel size for cal.camera.
+
+    Lasts until Micro-Manager is restarted; the lines from cal.cfg_lines() make it
+    permanent. Returns the value for binning 1.
+    """
+    px1 = cal.pixel_size_um / binning_factor(cal.binning)
+    if preset not in as_list(core.get_available_pixel_size_configs()):
+        core.define_pixel_size_config(preset, "Core", "Camera", cal.camera)
+    core.set_pixel_size_um(preset, px1)
+    log.info("Micro-Manager pixel size for %s set to %.4f um (binning 1)", cal.camera, px1)
+    return px1
+
+
 # ----------------------------------------------------------------------------- grid
 
 @dataclass
@@ -276,25 +321,30 @@ class Tile:
     y_um: float
 
 
-def field_of_view_um(cal: CameraCalibration) -> tuple[float, float]:
-    """Stage travel along X and along Y that spans one camera frame."""
+def field_of_view_um(cal: CameraCalibration, image_size=None) -> tuple[float, float]:
+    """Stage travel along X and along Y that spans one camera frame.
+
+    image_size (width, height) is the current, possibly cropped, image size;
+    default: the size at calibration time.
+    """
+    w, h = image_size or (cal.width, cal.height)
     fov = []
     for j in range(2):
         kx, ky = np.abs(cal.K[:, j])
-        fov.append(min(cal.width / kx if kx > 0 else math.inf,
-                       cal.height / ky if ky > 0 else math.inf))
+        fov.append(min(w / kx if kx > 0 else math.inf, h / ky if ky > 0 else math.inf))
     return fov[0], fov[1]
 
 
 def plan_grid(center_xy, width_um: float, height_um: float, cal: CameraCalibration,
-              overlap: float = 0.15) -> list[Tile]:
+              overlap: float = 0.15, image_size=None) -> list[Tile]:
     """Snake-ordered tile centres covering width_um x height_um around center_xy.
 
     Rows run along stage X; every other row is reversed to save travel.
+    image_size: current (width, height) of the camera image, if cropped since calibrating.
     """
     if not 0 <= overlap < 0.9:
         raise ValueError("overlap must be in [0, 0.9)")
-    fov = field_of_view_um(cal)
+    fov = field_of_view_um(cal, image_size)
     step = [f * (1 - overlap) for f in fov]
     n = [max(1, math.ceil(max(span - f, 0.0) / s - 1e-9) + 1)
          for span, f, s in zip((width_um, height_um), fov, step)]
@@ -381,13 +431,13 @@ def acquire_overview(core, out_root, width_um: float, height_um: float, cal: Cam
     camera = core.get_camera_device()
     if camera != cal.camera:
         raise RuntimeError(f"Calibration is for {cal.camera}, the current camera is {camera}.")
-    size = (int(core.get_image_width()), int(core.get_image_height()))
-    if size != (cal.width, cal.height) or _binning(core, camera) != str(cal.binning):
-        raise RuntimeError(f"Image is {size[0]}x{size[1]}, binning {_binning(core, camera)}; the calibration "
-                           f"was {cal.width}x{cal.height}, binning {cal.binning}. Recalibrate or restore the ROI.")
+    binning = _binning(core, camera)
+    if binning_factor(binning) != binning_factor(cal.binning):
+        raise RuntimeError(f"Binning is {binning}, the calibration was made at binning {cal.binning}. Recalibrate.")
+    size = (int(core.get_image_width()), int(core.get_image_height()))  # may be cropped since calibrating
     x0, y0 = get_xy(core)
     center = (x0, y0) if center_xy is None else tuple(center_xy)
-    tiles = plan_grid(center, width_um, height_um, cal, overlap)
+    tiles = plan_grid(center, width_um, height_um, cal, overlap, image_size=size)
     n_rows, n_cols = tiles[-1].row + 1, max(t.col for t in tiles) + 1
     log.info("Overview: %d x %d = %d tiles around (%.1f, %.1f) um", n_cols, n_rows, len(tiles), *center)
 
@@ -433,6 +483,7 @@ def acquire_overview(core, out_root, width_um: float, height_um: float, cal: Cam
         "width_um": width_um,
         "height_um": height_um,
         "overlap": overlap,
+        "image_size_px": list(size),
         "exposure_ms": float(core.get_exposure()),
         "calibration": asdict(cal),
         "geometry": geometry,

@@ -32,14 +32,16 @@ def smooth_noise(n, sigma_px, seed):
 class FakeCore:
     """Just enough of pycromanager's Core for scapecontrol, with a simulated camera.
 
-    The camera sees sample point P = A @ (p - c) - S at pixel p when the stage is at S,
-    so a stage move d shifts the image by inv(A) @ d, i.e. K = inv(A).
+    The camera sees sample point P = A @ (p - c) - S at sensor pixel p when the stage
+    is at S, so a stage move d shifts the image by inv(A) @ d, i.e. K = inv(A).
+    The camera ROI crops the sensor image.
     """
 
     def __init__(self, A, width=161, height=121, pixel_size_known=0.0):
         self.A = np.asarray(A, float)
-        self.w, self.h = width, height
-        self.c = np.array([(width - 1) / 2, (height - 1) / 2])
+        self.W, self.H = width, height
+        self.roi = [0, 0, width, height]
+        self.c = np.array([(width - 1) / 2, (height - 1) / 2])  # sensor centre
         self.sample = 1000 + 300 * smooth_noise(CANVAS_PX, 3.0 / CANVAS_UM_PER_PX, seed=1)
         yy, xx = np.mgrid[0:height, 0:width]
         r2 = ((xx - self.c[0]) / width) ** 2 + ((yy - self.c[1]) / height) ** 2
@@ -47,13 +49,19 @@ class FakeCore:
         self.static[30:34, 40:44] *= 0.3         # dust on the sensor
         self.xy = np.array([12.0, -7.0])
         self.pixel_size_known = pixel_size_known
+        self.pixel_configs = {}
         self.calls = []
         self.rng = np.random.default_rng(2)
         self._last = None
 
     # rendering
+    def _crop(self, img):
+        x, y, w, h = self.roi
+        return img[y:y + h, x:x + w]
+
     def render(self, S):
-        yy, xx = np.mgrid[0:self.h, 0:self.w]
+        """Noise-free image (cropped to the ROI) with the stage at S."""
+        yy, xx = np.mgrid[0:self.H, 0:self.W]
         p = np.stack([xx - self.c[0], yy - self.c[1]], axis=-1).astype(float)
         P = p @ self.A.T - np.asarray(S, float)
         u = P[..., 0] / CANVAS_UM_PER_PX + CANVAS_PX / 2
@@ -63,14 +71,17 @@ class FakeCore:
         s = self.sample
         val = (s[v0, u0] * (1 - fu) * (1 - fv) + s[v0, u0 + 1] * fu * (1 - fv)
                + s[v0 + 1, u0] * (1 - fu) * fv + s[v0 + 1, u0 + 1] * fu * fv)
-        return val
+        return self._crop(val)
 
     # pycromanager-like API
     def get_camera_device(self): return dev.TRANSMITTED_CAMERA
     def get_pixel_size_um(self): return self.pixel_size_known
-    def get_image_width(self): return self.w
-    def get_image_height(self): return self.h
+    def get_image_width(self): return self.roi[2]
+    def get_image_height(self): return self.roi[3]
     def get_image_bit_depth(self): return 16
+    def is_sequence_running(self): return False
+    def clear_roi(self): self.roi = [0, 0, self.W, self.H]
+    def set_roi(self, x, y, w, h): self.roi = [x, y, w, h]
     def get_property(self, d, p): return "1"
     def get_focus_device(self): return dev.Z_STAGE
     def get_position(self, d): return 100.0
@@ -81,6 +92,9 @@ class FakeCore:
     def wait_for_device(self, d): pass
     def get_loaded_devices(self): return list(dev.TRANSMITTED_DEVICES) + ["Core"]
     def get_available_configs(self, g): return ["Camera-1", "Camera-2", dev.TRANSMITTED_PRESET]
+    def get_available_pixel_size_configs(self): return list(self.pixel_configs)
+    def define_pixel_size_config(self, res, d, p, v): self.pixel_configs[res] = (d, p, v)
+    def set_pixel_size_um(self, res, px): self.pixel_size_known = px
     def set_shutter_open(self, d, s): self.calls.append(("shutter", d, s))
     def set_property(self, d, p, v): self.calls.append(("prop", d, p, v))
     def set_config(self, g, p): self.calls.append(("config", g, p))
@@ -89,11 +103,15 @@ class FakeCore:
     def set_auto_shutter(self, s): self.calls.append(("autoshutter", s))
 
     def snap_image(self):
-        img = self.render(self.xy) * self.static + self.rng.normal(0, 5, (self.h, self.w))
+        roi, self.roi = self.roi, [0, 0, self.W, self.H]
+        full = self.render(self.xy) * self.static
+        self.roi = roi
+        img = self._crop(full) + self.rng.normal(0, 5, (roi[3], roi[2]))
         self._last = np.clip(img, 0, 65535).astype(np.uint16)
 
     def get_tagged_image(self):
-        return SimpleNamespace(pix=self._last.ravel(), tags={"Height": self.h, "Width": self.w})
+        h, w = self._last.shape
+        return SimpleNamespace(pix=self._last.ravel(), tags={"Height": h, "Width": w})
 
 
 def camera_matrix(pixel_size=0.8, tilt_deg=1.0):
@@ -122,6 +140,36 @@ def test_calibration_recovers_camera_geometry():
     assert "stage +X moves the image down (+y)" in cal.describe()
 
 
+def test_calibration_with_unknown_pixel_size():
+    """No pixel size anywhere: a rough one from small test moves sets the measuring step."""
+    A = camera_matrix(pixel_size=0.8)
+    core = FakeCore(A, pixel_size_known=0.0)
+    start = core.xy.copy()
+    cal = sc.calibrate_camera(core, settle_s=0)
+    assert np.allclose(cal.K, np.linalg.inv(A), atol=0.02 * np.abs(np.linalg.inv(A)).max())
+    assert cal.step_um == pytest.approx(0.15 * 0.8 * 121, rel=0.05)  # 15% of the field of view
+    assert np.allclose(core.xy, start)
+    moves = [abs(c[1] - start[0]) for c in core.calls if c[0] == "xy" and c[2] == start[1]]
+    assert max(moves) < 30  # never a big blind move
+
+
+def test_apply_pixel_size_tells_micromanager():
+    core = FakeCore(camera_matrix())
+    cal = sc.calibrate_camera(core, step_um=20.0, settle_s=0)
+    px = sc.apply_pixel_size(core, cal)
+    assert px == pytest.approx(0.8, rel=0.01) and core.get_pixel_size_um() == px
+    assert core.pixel_configs["ResTransmitted"] == ("Core", "Camera", dev.TRANSMITTED_CAMERA)
+
+
+def test_crop_camera():
+    core = FakeCore(camera_matrix())
+    assert sc.crop_camera(core, crop_y_px=10) == (161, 101)
+    assert core.roi == [0, 10, 161, 101]
+    assert sc.crop_camera(core) == (161, 121)  # 0, 0 restores the full frame
+    with pytest.raises(ValueError):
+        sc.crop_camera(core, crop_y_px=61)
+
+
 def test_plan_grid_single_tile_and_snake():
     cal = CameraCalibration.from_pixel_size("cam", 1.0, 100, 80)
     assert len(sc.plan_grid((5, 5), 0, 0, cal)) == 1
@@ -133,6 +181,9 @@ def test_plan_grid_single_tile_and_snake():
     xs = sorted({round(t.x_um, 6) for t in tiles})
     assert np.mean(xs) == pytest.approx(0) and len(rows) >= 2
     assert xs[1] - xs[0] == pytest.approx(90.0)  # 100 px * 1 um * (1 - 0.1)
+    cropped = sc.plan_grid((0, 0), 300, 200, cal, overlap=0.1, image_size=(100, 40))
+    ys = sorted({round(t.y_um, 6) for t in cropped})
+    assert ys[1] - ys[0] == pytest.approx(36.0)  # 40 px high after cropping
 
 
 def test_plan_grid_refuses_huge_grid():
@@ -141,28 +192,39 @@ def test_plan_grid_refuses_huge_grid():
         sc.plan_grid((0, 0), 50_000, 50_000, cal)
 
 
-def test_overview_mosaic_matches_sample(tmp_path):
+@pytest.mark.parametrize("crop_y_px", [0, 10])
+def test_overview_mosaic_matches_sample(tmp_path, crop_y_px):
+    """Calibrate on the full frame (with vignetting and dust), optionally crop, then acquire."""
     A = camera_matrix()
     core = FakeCore(A)
     start = core.xy.copy()
     cal = sc.calibrate_camera(core, step_um=20.0, settle_s=0)
+    core.static = np.ones_like(core.static)  # tiles without vignetting/dust, to compare with render()
+    size = sc.use_transmitted_light(core, crop_y_px=crop_y_px)
+    assert size == (161, 121 - 2 * crop_y_px)
     ov = sc.acquire_overview(core, tmp_path, 260, 180, cal, overlap=0.15, settle_s=0)
     assert np.allclose(core.xy, start)
     assert len(list((ov.folder / "tiles").glob("*.tif"))) == len(ov.meta["tiles"]) > 1
+    assert ov.meta["image_size_px"] == list(size)
 
-    # A snap at mosaic_to_stage(m) must show, at the camera centre, what the mosaic shows at m.
+    # Everywhere the mosaic is covered, a snap at mosaic_to_stage(m) must show at its
+    # image centre what the mosaic shows at m.
     H, W = ov.mosaic.shape
-    rng = np.random.default_rng(4)
     half = 7
-    for _ in range(10):
-        m = (int(rng.integers(W // 4, 3 * W // 4)), int(rng.integers(H // 4, 3 * H // 4)))
-        S = ov.mosaic_to_stage(*m)
-        img = core.render(S)
-        cx, cy = core.c.astype(int)
-        a = img[cy - half:cy + half + 1, cx - half:cx + half + 1].ravel()
-        b = ov.mosaic[m[1] - half:m[1] + half + 1, m[0] - half:m[0] + half + 1].astype(float).ravel()
-        assert np.corrcoef(a, b)[0, 1] > 0.9
-        assert np.allclose(ov.stage_to_mosaic(*S), m, atol=1e-6)
+    checked = 0
+    for y in range(half, H - half, 12):
+        for x in range(half, W - half, 12):
+            b = ov.mosaic[y - half:y + half + 1, x - half:x + half + 1].astype(float).ravel()
+            if b.min() == 0:  # bounding-box corner not covered by any tile (camera tilt)
+                continue
+            S = ov.mosaic_to_stage(x, y)
+            img = core.render(S)
+            cy, cx = (img.shape[0] - 1) // 2, (img.shape[1] - 1) // 2
+            a = img[cy - half:cy + half + 1, cx - half:cx + half + 1].ravel()
+            assert np.corrcoef(a, b)[0, 1] > 0.95, (x, y)
+            assert np.allclose(ov.stage_to_mosaic(*S), (x, y), atol=1e-6)
+            checked += 1
+    assert checked > 400
 
     again = sc.Overview.load(ov.folder)
     assert again.mosaic.shape == ov.mosaic.shape
