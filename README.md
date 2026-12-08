@@ -69,7 +69,8 @@ Changes compared with the MM1.4 config are listed at the top of the .cfg. In sho
   `SCAPE_mm2p0_v1_Omicron.cfg`, which has them, `Omicron USB 488 ` (its label ended in a space)
   is renamed `Omicron USB 488`.
 - Group `LED:387nm` now drives `LED:387nm`. Before, it changed `LED:White`.
-- The TransmittedCam pixel size is filled in after the calibration (notebook step 3).
+- TransmittedCam pixel size: 0.3631 µm at binning 1, measured on 2026-12-08 with notebook
+  step 3. Remeasure after changing the objective or the camera mounting.
 
 ### Omicron USB lasers crash MM 2.0
 
