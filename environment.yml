@@ -1,6 +1,6 @@
 # Create once (Miniforge Prompt, in this folder):
 #   conda env create -f environment.yml
-# Versions are pinned to the set tested on 2026-12-08. pycromanager has to match the
+# Versions are pinned to the set tested on 2026-12-09. pycromanager has to match the
 # Micro-Manager 2.0 nightly in use (2.0.3 20261014): update the two together.
 name: scapecontrol
 channels:
@@ -14,6 +14,8 @@ dependencies:
   - tifffile=2026.3.3
   - matplotlib=3.11.2
   - ipykernel=7.4.0
+  - napari=0.10.0      # position picker (notebook 02)
+  - pyqt=5.15.11
   - pytest=9.2.0
   - pip
   - pip:

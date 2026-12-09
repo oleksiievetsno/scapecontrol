@@ -32,5 +32,9 @@ TRANSMITTED_PRESET = "TransmittedCam"
 CHANNEL_GROUP = "Channel"
 PLOGIC_ALL_OFF = "none of outputs 1-7"
 
+# Stitching: the left ~15% of the Thorlabs image is hazy (oblique light at the edge of
+# the illuminated field), so overviews avoid it wherever a neighbouring tile covers it
+TRANSMITTED_STITCH_TRIM = {"left": 0.15}
+
 # Devices the transmitted-light overview needs
 TRANSMITTED_DEVICES = (TRANSMITTED_CAMERA, LED_WHITE, XY_STAGE, Z_STAGE, FILTER_SLIDER, PLOGIC)

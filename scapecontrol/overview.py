@@ -27,6 +27,7 @@ import numpy as np
 import tifffile
 
 from .microscope import as_list, get_xy, move_xy, snap
+from .stitching import StitchResult, stitch
 
 log = logging.getLogger(__name__)
 
@@ -224,22 +225,23 @@ def _binning(core, camera) -> str:
         return "1"
 
 
-def _measure_move(core, ref, x0, y0, d_um, axis, settle_s):
+def _measure_move(core, ref, x0, y0, d_um, axis, settle_s, approach_um=0.0):
     """Image shift (dx, dy, quality) after moving the stage d_um along "X" or "Y"; returns to (x0, y0)."""
     dx_um, dy_um = (d_um, 0.0) if axis == "X" else (0.0, d_um)
-    move_xy(core, x0 + dx_um, y0 + dy_um, settle_s)
+    move_xy(core, x0 + dx_um, y0 + dy_um, settle_s, approach_um=approach_um)
     try:
         sx, sy, q = measure_shift(ref, snap(core))
     finally:
-        move_xy(core, x0, y0, settle_s)
+        move_xy(core, x0, y0, settle_s, approach_um=approach_um)
     log.info("stage +%s %.1f um -> image shift (%.1f, %.1f) px, quality %.1f", axis, d_um, sx, sy, q)
     return sx, sy, q
 
 
-def _rough_pixel_size(core, ref, x0, y0, settle_s, min_quality, trial_steps=(5.0, 25.0, 125.0)):
+def _rough_pixel_size(core, ref, x0, y0, settle_s, min_quality, approach_um=0.0,
+                      trial_steps=(5.0, 25.0, 125.0)):
     """Pixel size from the smallest X move that shifts the image by at least 8 px."""
     for d in trial_steps:
-        sx, sy, q = _measure_move(core, ref, x0, y0, d, "X", settle_s)
+        sx, sy, q = _measure_move(core, ref, x0, y0, d, "X", settle_s, approach_um)
         if q >= min_quality and math.hypot(sx, sy) >= 8:
             return d / math.hypot(sx, sy)
     raise RuntimeError(f"The image did not follow X stage moves of up to {trial_steps[-1]:.0f} um. "
@@ -247,7 +249,8 @@ def _rough_pixel_size(core, ref, x0, y0, settle_s, min_quality, trial_steps=(5.0
 
 
 def calibrate_camera(core, step_um: float | None = None, settle_s: float = 0.3,
-                     min_quality: float = 8.0, fov_fraction: float = 0.15) -> CameraCalibration:
+                     min_quality: float = 8.0, fov_fraction: float = 0.15,
+                     approach_um: float = 20.0) -> CameraCalibration:
     """Measure K for the current camera by moving the stage +X and +Y by step_um.
 
     Needs a focused field with some structure. The stage returns to its start
@@ -255,21 +258,24 @@ def calibrate_camera(core, step_um: float | None = None, settle_s: float = 0.3,
     step_um is fov_fraction of the field of view, using Micro-Manager's pixel
     size or, when that is unknown, a rough one from a first small test move
     (5 um, then 25 and 125 um, until the image moves by at least 8 px).
+    Every snap position, the reference included, is approached from
+    (-approach_um, -approach_um) so that stage backlash does not bias the scale.
     """
     camera = core.get_camera_device()
     x0, y0 = get_xy(core)
     cols, quality = [], []
     try:
+        move_xy(core, x0, y0, settle_s, approach_um=approach_um)
         ref = snap(core)
         h, w = ref.shape[:2]
         if step_um is None:
             px = float(core.get_pixel_size_um())
             if px <= 0:
-                px = _rough_pixel_size(core, ref, x0, y0, settle_s, min_quality)
+                px = _rough_pixel_size(core, ref, x0, y0, settle_s, min_quality, approach_um)
                 log.info("rough pixel size %.4f um", px)
             step_um = fov_fraction * px * min(w, h)
         for axis in "XY":
-            sx, sy, q = _measure_move(core, ref, x0, y0, step_um, axis, settle_s)
+            sx, sy, q = _measure_move(core, ref, x0, y0, step_um, axis, settle_s, approach_um)
             if q < min_quality:
                 raise RuntimeError(
                     f"Weak correlation for the {axis} move (quality {q:.1f} < {min_quality}). "
@@ -279,7 +285,7 @@ def calibrate_camera(core, step_um: float | None = None, settle_s: float = 0.3,
             cols.append((sx / step_um, sy / step_um))
             quality.append(round(q, 1))
     finally:
-        move_xy(core, x0, y0, settle_s)
+        move_xy(core, x0, y0, settle_s, approach_um=approach_um)
 
     K = np.array(cols).T  # column j = image shift (px) per um of stage axis j
     n0, n1 = np.linalg.norm(K, axis=0)
@@ -362,53 +368,44 @@ def plan_grid(center_xy, width_um: float, height_um: float, cal: CameraCalibrati
 
 # --------------------------------------------------------------------------- mosaic
 
-def build_mosaic(images, stage_xy, K):
-    """Paste tiles at the offsets their stage positions imply.
-
-    images and K must be at the same binning. Returns the mosaic and the
-    geometry needed to convert mosaic pixels to stage positions.
-    """
-    S = np.asarray(stage_xy, dtype=float)
-    K = np.asarray(K, dtype=float)
-    h, w = images[0].shape[:2]
-    offsets = np.rint(-(S - S[0]) @ K.T).astype(int)  # (x, y) of each tile's top-left corner
-    shift = offsets.min(axis=0)
-    offsets -= shift
-    mosaic = np.zeros((offsets[:, 1].max() + h, offsets[:, 0].max() + w) + images[0].shape[2:],
-                      dtype=images[0].dtype)
-    for (ox, oy), img in zip(offsets, images):
-        mosaic[oy:oy + h, ox:ox + w] = img
-    geometry = {
-        "k_px_per_um": K.tolist(),
-        "stage_origin_um": S[0].tolist(),
-        "offset_shift_px": shift.tolist(),
-        "tile_center_px": [(w - 1) / 2, (h - 1) / 2],
-    }
-    return mosaic, offsets, geometry
-
-
 @dataclass
 class Overview:
+    """A stitched overview: the mosaic plus what is needed to map it to the stage.
+
+    Each tile record holds the tile's stage position (x/y_actual_um) and its
+    top-left corner in the mosaic (mosaic_x/y_px, measured by the stitching);
+    geometry holds K (mosaic px per um) and the tile centre. A mosaic point is
+    converted through the tile whose centre is nearest to it.
+    """
+
     folder: Path
     mosaic: np.ndarray
     meta: dict
 
-    def _geometry(self):
-        g = self.meta["geometry"]
-        return (np.asarray(g["k_px_per_um"]), np.asarray(g["stage_origin_um"]),
-                np.asarray(g["offset_shift_px"]), np.asarray(g["tile_center_px"]))
+    def _tiles(self):
+        g, recs = self.meta["geometry"], self.meta["tiles"]
+        P = np.array([[r["mosaic_x_px"], r["mosaic_y_px"]] for r in recs], float)
+        S = np.array([[r["x_actual_um"], r["y_actual_um"]] for r in recs], float)
+        return np.asarray(g["k_px_per_um"], float), np.asarray(g["tile_center_px"], float), P, S
+
+    @property
+    def pixel_size_um(self) -> float:
+        return float(self.meta["mosaic_pixel_size_um"])
 
     def mosaic_to_stage(self, x_px: float, y_px: float) -> tuple[float, float]:
         """Stage position (um) that puts mosaic pixel (x_px, y_px) at the camera centre."""
-        K, S0, shift, c = self._geometry()
-        s = S0 + np.linalg.solve(K, c - np.array([x_px, y_px], float) - shift)
+        K, c, P, S = self._tiles()
+        m = np.array([x_px, y_px], float)
+        i = int(np.argmin(np.linalg.norm(P + c - m, axis=1)))
+        s = S[i] + np.linalg.solve(K, c - (m - P[i]))
         return float(s[0]), float(s[1])
 
     def stage_to_mosaic(self, x_um: float, y_um: float) -> tuple[float, float]:
         """Mosaic pixel that is at the camera centre when the stage is at (x_um, y_um)."""
-        K, S0, shift, c = self._geometry()
-        m = c - shift - K @ (np.array([x_um, y_um], float) - S0)
-        return float(m[0]), float(m[1])
+        K, c, P, S = self._tiles()
+        seen = P + c - (np.array([x_um, y_um], float) - S) @ K.T  # the point as placed by each tile
+        i = int(np.argmin(np.linalg.norm(seen - (P + c), axis=1)))
+        return float(seen[i, 0]), float(seen[i, 1])
 
     @classmethod
     def load(cls, folder) -> "Overview":
@@ -417,14 +414,59 @@ class Overview:
         return cls(folder, tifffile.imread(folder / "mosaic.tif"), meta)
 
 
-def acquire_overview(core, out_root, width_um: float, height_um: float, cal: CameraCalibration, *,
-                     overlap: float = 0.15, center_xy=None, settle_s: float = 0.2, bin_factor: int = 1,
-                     name: str = "overview", save_tiles: bool = True, extra_meta: dict | None = None) -> Overview:
-    """Acquire a tiled overview with the current camera and save it.
+def _save_stitched(folder: Path, meta: dict, res: StitchResult, tile_shape, bin_factor: int) -> Overview:
+    """Write mosaic.tif, flatfield.tif and overview.json for a stitched overview."""
+    h, w = tile_shape[:2]
+    px_um = 1.0 / math.sqrt(abs(np.linalg.det(res.K)))
+    for rec, (x, y) in zip(meta["tiles"], res.positions):
+        rec["mosaic_x_px"], rec["mosaic_y_px"] = int(x), int(y)
+    meta["bin_factor"] = int(bin_factor)
+    meta["mosaic_pixel_size_um"] = px_um
+    meta["geometry"] = {"k_px_per_um": np.asarray(res.K).tolist(),
+                        "tile_center_px": [(w - 1) / 2, (h - 1) / 2],
+                        "stitching": res.info}
+    tifffile.imwrite(folder / "mosaic.tif", res.mosaic, imagej=True,
+                     photometric="rgb" if res.mosaic.ndim == 3 else "minisblack",
+                     resolution=(1 / px_um, 1 / px_um), metadata={"unit": "um"})
+    tifffile.imwrite(folder / "flatfield.tif", np.asarray(res.flat, np.float32))
+    (folder / "overview.json").write_text(json.dumps(meta, indent=2))
+    return Overview(folder, res.mosaic, meta)
 
-    The grid is centred on center_xy (default: current stage position). Writes
-    <out_root>/<date_time>_<name>/ with tiles/ (full resolution), mosaic.tif
-    (binned by bin_factor, ImageJ pixel size) and overview.json (tile positions,
+
+def stitch_overview(folder, bin_factor: int | None = None, flatfield: bool = True,
+                    register: bool = True, trim: dict | None = None) -> Overview:
+    """Stitch an overview again from its saved tiles (e.g. one taken with an older
+    version, or with another binning or trim). Overwrites mosaic.tif and overview.json.
+
+    trim: tile margins to avoid in overlaps, e.g. devices.TRANSMITTED_STITCH_TRIM."""
+    folder = Path(folder)
+    meta = json.loads((folder / "overview.json").read_text())
+    b = int(bin_factor or meta.get("bin_factor", 1))
+    recs = meta["tiles"]
+    if any(not r.get("file") for r in recs):
+        raise RuntimeError(f"{folder} was saved without its tiles; it cannot be stitched again.")
+    cal = CameraCalibration(**meta["calibration"])
+    images = [bin_image(tifffile.imread(folder / r["file"]), b) for r in recs]
+    res = stitch(images, [(r["x_actual_um"], r["y_actual_um"]) for r in recs], cal.K / b,
+                 grid=[(r["row"], r["col"]) for r in recs], flatfield=flatfield, register=register,
+                 overlap=float(meta.get("overlap", 0.15)), trim=trim)
+    ov = _save_stitched(folder, meta, res, images[0].shape, b)
+    log.info("Stitched %s again: mosaic %dx%d px", folder.name, ov.mosaic.shape[1], ov.mosaic.shape[0])
+    return ov
+
+
+def acquire_overview(core, out_root, width_um: float, height_um: float, cal: CameraCalibration, *,
+                     overlap: float = 0.2, center_xy=None, settle_s: float = 0.2, bin_factor: int = 1,
+                     approach_um: float = 10.0, flatfield: bool = True, register: bool = True,
+                     trim: dict | None = None, name: str = "overview", save_tiles: bool = True,
+                     extra_meta: dict | None = None) -> Overview:
+    """Acquire a tiled overview with the current camera, stitch it and save it.
+
+    The grid is centred on center_xy (default: current stage position); every
+    tile is approached from (-approach_um, -approach_um) to cancel backlash.
+    Writes <out_root>/<date_time>_<name>/ with tiles/ (full resolution),
+    mosaic.tif (binned by bin_factor, shading-corrected, registered and blended,
+    ImageJ pixel size), flatfield.tif and overview.json (tile positions,
     calibration, geometry). The stage returns to its start position at the end,
     also after an error or interrupt.
     """
@@ -450,7 +492,7 @@ def acquire_overview(core, out_root, width_um: float, height_um: float, cal: Cam
     t_start = time.time()
     try:
         for t in tiles:
-            move_xy(core, t.x_um, t.y_um, settle_s)
+            move_xy(core, t.x_um, t.y_um, settle_s, approach_um=approach_um)
             img = snap(core)
             xa, ya = get_xy(core)
             fname = f"tile_r{t.row:03d}_c{t.col:03d}.tif"
@@ -469,15 +511,11 @@ def acquire_overview(core, out_root, width_um: float, height_um: float, cal: Cam
         except Exception:
             log.exception("Could not return the stage to (%.1f, %.1f) um", x0, y0)
 
-    mosaic, offsets, geometry = build_mosaic(images, actual, cal.K / bin_factor)
-    for rec, (ox, oy) in zip(records, offsets):
-        rec["mosaic_x_px"], rec["mosaic_y_px"] = int(ox), int(oy)
-    px_um = cal.pixel_size_um * bin_factor
+    res = stitch(images, actual, cal.K / bin_factor, grid=[(t.row, t.col) for t in tiles],
+                 flatfield=flatfield, register=register, overlap=overlap, trim=trim)
     meta = {
         "created": datetime.now().isoformat(timespec="seconds"),
         "camera": camera,
-        "bin_factor": bin_factor,
-        "mosaic_pixel_size_um": px_um,
         "z_um": z_um,
         "center_um": list(center),
         "width_um": width_um,
@@ -485,14 +523,12 @@ def acquire_overview(core, out_root, width_um: float, height_um: float, cal: Cam
         "overlap": overlap,
         "image_size_px": list(size),
         "exposure_ms": float(core.get_exposure()),
+        "approach_um": approach_um,
         "calibration": asdict(cal),
-        "geometry": geometry,
         "tiles": records,
         **(extra_meta or {}),
     }
-    tifffile.imwrite(folder / "mosaic.tif", mosaic, imagej=True,
-                     photometric="rgb" if mosaic.ndim == 3 else "minisblack",
-                     resolution=(1 / px_um, 1 / px_um), metadata={"unit": "um"})
-    (folder / "overview.json").write_text(json.dumps(meta, indent=2))
-    log.info("Saved %s (mosaic %dx%d px, %.0f s)", folder, mosaic.shape[1], mosaic.shape[0], time.time() - t_start)
-    return Overview(folder, mosaic, meta)
+    ov = _save_stitched(folder, meta, res, images[0].shape, bin_factor)
+    log.info("Saved %s (mosaic %dx%d px, %.0f s)", folder, ov.mosaic.shape[1], ov.mosaic.shape[0],
+             time.time() - t_start)
+    return ov

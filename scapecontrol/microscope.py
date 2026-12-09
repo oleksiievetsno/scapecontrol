@@ -129,8 +129,16 @@ def get_xy(core, stage: str = dev.XY_STAGE) -> tuple[float, float]:
     return float(core.get_x_position(stage)), float(core.get_y_position(stage))
 
 
-def move_xy(core, x_um: float, y_um: float, settle_s: float = 0.2, stage: str = dev.XY_STAGE) -> None:
-    """Move the XY stage, wait until it reports not busy, then wait settle_s."""
+def move_xy(core, x_um: float, y_um: float, settle_s: float = 0.2, stage: str = dev.XY_STAGE,
+            approach_um: float = 0.0) -> None:
+    """Move the XY stage, wait until it reports not busy, then wait settle_s.
+
+    approach_um > 0 first goes to (x - approach_um, y - approach_um), so every
+    position is reached from the same side and stage backlash cancels out.
+    """
+    if approach_um:
+        core.set_xy_position(stage, float(x_um) - approach_um, float(y_um) - approach_um)
+        core.wait_for_device(stage)
     core.set_xy_position(stage, float(x_um), float(y_um))
     core.wait_for_device(stage)
     if settle_s > 0:

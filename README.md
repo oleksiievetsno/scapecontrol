@@ -5,7 +5,9 @@ Thorlabs transmitted-light camera) through Micro-Manager 2.0 and
 [pycromanager](https://github.com/micro-manager/pycro-manager). The structure follows the earlier
 [scapecontrol](https://github.com/oleksiievetsno/scapecontrol) for the 40x SCAPE pilot system.
 
-Step 1, available now: a tiled transmitted-light overview with the Thorlabs camera and the white LED.
+Available now:
+1. a tiled, stitched transmitted-light overview with the Thorlabs camera and the white LED;
+2. picking positions on it in napari and saving them as a Micro-Manager position list (`.pos`).
 
 ## Layout
 
@@ -15,8 +17,11 @@ Step 1, available now: a tiled transmitted-light overview with the Thorlabs came
 | `configs/SCAPE_mm2p0_v1_Omicron.cfg` | The same with the Omicron USB lasers and the OBIS (needs the fix below) |
 | `scapecontrol/devices.py` | Device labels and preset names. Keep in sync with the .cfg |
 | `scapecontrol/microscope.py` | Connecting, switching to transmitted light, snapping, stage moves |
-| `scapecontrol/overview.py` | Camera-to-stage calibration, tile grid, acquisition, mosaic |
-| `notebooks/01_transmitted_overview.ipynb` | Step 1, cell by cell |
+| `scapecontrol/overview.py` | Camera-to-stage calibration, tile grid, acquisition, mosaic-to-stage mapping |
+| `scapecontrol/stitching.py` | Shading correction, alignment of neighbouring tiles, blending |
+| `scapecontrol/positions.py` | napari position picker, `.pos` files |
+| `notebooks/01_transmitted_overview.ipynb` | Step 1: calibrate and take an overview |
+| `notebooks/02_pick_positions.ipynb` | Step 2: pick positions in napari, save the `.pos` |
 | `calibration/` | Camera calibrations written by the notebook |
 | `data/` | Overviews, one subfolder per run (not in git) |
 | `.vscode/settings.json` | Makes VS Code use the `scapecontrol` environment for this folder |
@@ -103,11 +108,43 @@ fix is a corrected `OmicronxXDevices64.dll` from Omicron.
    about the camera mounting. Micro-Manager gets the pixel size too, and the notebook prints the
    config lines that keep it after a restart.
 4. Plan the grid (nothing moves).
-5. Acquire: snake scan around the current position. The stage returns to its start position at the
-   end, even after an error. Output folder `data/<date_time>_overview/`: `tiles/*.tif`, `mosaic.tif`
-   (ImageJ pixel size) and `overview.json` (stage position of every tile, calibration, geometry).
+5. Acquire: snake scan around the current position, every tile approached from the same side (no
+   backlash between rows). The stage returns to its start position at the end, even after an error.
+   Output folder `data/<date_time>_overview/`: `tiles/*.tif`, `mosaic.tif` (ImageJ pixel size),
+   `flatfield.tif` and `overview.json` (stage position and mosaic position of every tile,
+   calibration, stitching result).
 6. `ov.mosaic_to_stage(x_px, y_px)` gives the stage position that brings a mosaic point to the
-   camera centre. This is the starting point for picking SCAPE positions.
+   camera centre.
+
+### Stitching
+
+1. **Shading:** the per-pixel median of all tiles is the illumination pattern plus the dust in the
+   light path; every tile is divided by it (`flatfield.tif`).
+2. **Alignment:** neighbouring tiles are matched on their overlap, only near the offset the stage
+   predicts (so dust that looks the same in every tile cannot cause false matches). A scale/rotation
+   fitted to the matches corrects the calibration, then all tile positions are solved together.
+   On 2026-12-08 data: 66 of 76 neighbour pairs matched, 0.6 px residual.
+3. **Blending:** overlaps cross-fade, concentrated in the middle of the overlap. The left ~15% of the
+   Thorlabs image is hazy (oblique light at the edge of the illuminated field: out-of-focus objects
+   show as dark blobs there), so it is used only where no neighbour covers it
+   (`devices.TRANSMITTED_STITCH_TRIM`). That needs an overlap above 15%; notebook 01 uses 25%.
+
+`sc.stitch_overview(folder)` stitches an existing overview again from its saved tiles, e.g. one
+taken before these improvements (notebook 02, `RESTITCH = True`).
+
+## Step 2: pick positions
+
+`notebooks/02_pick_positions.ipynb` (no microscope connection needed):
+
+1. Load the newest overview (or a named one); optionally stitch it again.
+2. napari opens with the overview: click to add positions, select tool to move or delete them. An
+   existing `positions.pos` is loaded for editing.
+3. Save: `data/<overview>/positions.pos` (Micro-Manager 2.0 format; XY stage, and Z = focus of the
+   overview unless set otherwise) plus `positions.png`. In Micro-Manager: *Stage Position List* ›
+   **Load…**.
+
+A position puts the clicked point in the centre of the Thorlabs camera. If the SCAPE cameras are
+centred elsewhere, that offset still has to be measured and added.
 
 ## Tests
 
@@ -115,6 +152,8 @@ fix is a corrected `OmicronxXDevices64.dll` from Omicron.
 python -m pytest
 ```
 
-A fake Micro-Manager core renders a synthetic sample through a camera with known pixel size,
-rotation and mirroring. The tests check that the calibration recovers them and that mosaic
-positions match the stage.
+`tests/fakecore.py` simulates the microscope: a synthetic sample seen through a camera with known
+pixel size, rotation and mirroring, with vignetting, dust and stage backlash on request. The tests
+check that the calibration recovers the geometry (also with backlash), that shading correction and
+alignment put every tile where the stage really was, that mosaic points map back to the stage, and
+that positions survive napari and the `.pos` file.
