@@ -187,7 +187,7 @@ class CameraCalibration:
         return "\n".join(lines)
 
     def cfg_lines(self) -> str:
-        """Pixel-size lines for configs/SCAPE_mm2p0_v1.cfg (value converted to binning 1)."""
+        """Pixel-size lines for the Micro-Manager config (value converted to binning 1)."""
         return ("ConfigPixelSize,ResTransmitted,Core,Camera,TransmittedCam\n"
                 f"PixelSize_um,ResTransmitted,{self.pixel_size_um / binning_factor(self.binning):.4f}")
 

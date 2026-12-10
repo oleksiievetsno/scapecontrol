@@ -13,9 +13,9 @@ Available now:
 
 | Path | Contents |
 |---|---|
-| `configs/SCAPE_mm2p0_v1.cfg` | Micro-Manager 2.0 config: the MM1.4 `20250804_Test9.cfg` plus the Thorlabs camera, without the Omicron lasers |
-| `configs/SCAPE_mm2p0_v1_Omicron.cfg` | The same with the Omicron USB lasers and the OBIS (needs the fix below) |
-| `scapecontrol/devices.py` | Device labels and preset names. Keep in sync with the .cfg |
+| `configs/SCAPE_mm2p0_v5.cfg` | Current Micro-Manager 2.0 config: Tiger, both PVCAM cameras, Thorlabs camera, 488/561/638 lasers, LightSheetManager. Lower numbers are older versions |
+| `scapecontrol/config.py` | Finds the newest config (highest `v<N>`) and reads it |
+| `scapecontrol/devices.py` | Device labels and preset names, as in the newest config |
 | `scapecontrol/microscope.py` | Connecting, switching to transmitted light, snapping, stage moves |
 | `scapecontrol/overview.py` | Camera-to-stage calibration, tile grid, acquisition, mosaic-to-stage mapping |
 | `scapecontrol/stitching.py` | Shading correction, alignment of neighbouring tiles, blending |
@@ -59,20 +59,26 @@ The notebook imports the package from the folder above it, so nothing needs inst
 
 ## Micro-Manager 2.0
 
-1. Close Micro-Manager 1.4. This config uses the Tiger (COM13) and the PVCAM cameras, and a port
-   or camera can only be open in one program.
-2. In MM 2.0: *Devices › Load Hardware Configuration* → `configs/SCAPE_mm2p0_v1.cfg`.
+1. Close Micro-Manager 1.4 and any laser software. This config uses the Tiger (COM13), the OBIS
+   (COM14), the Omicron lasers and the cameras, and each can only be open in one program.
+2. In MM 2.0: *Devices › Load Hardware Configuration* → `configs/SCAPE_mm2p0_v5.cfg`. **Its startup
+   preset switches all three lasers on.** The overview scripts block them through the PLogic
+   trigger (all outputs off, shutter closed); they do not switch the lasers themselves off.
 3. *Tools › Options* → tick **Run server on port 4827** (pycromanager connects through it).
 
-Changes compared with the MM1.4 config are listed at the top of the .cfg. In short:
+**Saving a new version:** save it as `configs/SCAPE_mm2p0_v<N+1>.cfg`. The scripts use the highest
+number, and `python -m pytest tests/test_config.py` tells whether they still match it.
+
+Changes compared with the MM1.4 config `20250804_Test9.cfg`:
 
 - New `TransmittedCam` (TSI, CameraID 39725) and a `Camera` preset `TransmittedCam` with
   `LED:White` as the shutter, so the LED is on only while the camera exposes. The filter slider
   stays at *SCAPE*, like in the PVCAM presets: the Thorlabs camera uses the same light path, so
   switching cameras never moves it.
-- No devices from the Omicron driver library (the two LuxX lasers and the OBIS), see below. In
-  `SCAPE_mm2p0_v1_Omicron.cfg`, which has them, `Omicron USB 488 ` (its label ended in a space)
-  is renamed `Omicron USB 488`.
+- `LightSheetDeviceManager` for the LightSheetManager plugin (SCAPE geometry), with its device
+  assignments in the startup preset.
+- `Omicron USB 488 ` (its label ended in a space) is renamed `Omicron USB 488`, and the laser groups
+  are called `488 Laser ON/OFF` and so on.
 - Group `LED:387nm` now drives `LED:387nm`. Before, it changed `LED:White`.
 - TransmittedCam pixel size: 0.3631 µm at binning 1, measured on 2026-12-08 with notebook
   step 3. Remeasure after changing the objective or the camera mounting.
@@ -84,15 +90,18 @@ works while the program's memory sits below 4 GB. MM 1.4's Java keeps it there. 
 built with *high-entropy address randomisation*, which puts memory above 4 GB, so MM 2.0 crashes
 (stack overflow, `0xc00000fd`) when the "Omicron USB" device is created. Verified 2026-12-08: the
 device loads, and lists both LuxX lasers, only in a process with high-entropy randomisation off.
-The OBIS device itself loads fine, but it comes from the same driver library, which starts the SDK
-as soon as it is loaded, so `SCAPE_mm2p0_v1.cfg` leaves it out too.
+The OBIS comes from the same driver library, which starts the SDK as soon as it is loaded.
+
+**Solved on the SCAPE PC on 2026-12-10** with the setting below; v5 loads all three lasers. It has to
+be repeated on another PC, or if Micro-Manager is installed in another folder.
 
 To use the lasers from MM 2.0, switch high-entropy randomisation off for MM 2.0's Java only:
 *Windows Security › App & browser control › Exploit protection settings › Program settings › Add
 program to customize › Choose exact file path* → `C:\Program Files\Micro-Manager-2.0\jre\bin\javaw.exe`,
-then under *High-entropy ASLR* tick *Override system settings* and set it to *Off* (admin rights
-needed). Then load `SCAPE_mm2p0_v1_Omicron.cfg`. This makes memory addresses in MM 2.0 easier to
-predict, a weaker defence against memory exploits; MM 1.4's Java runs that way anyway. The real
+then under *Randomize memory allocations (Bottom-up ASLR)* tick *Override system settings*, leave the
+switch *On* and tick *Don't use high entropy* (admin rights needed). Do not change *High-entropy
+ASLR* on the *System settings* tab: that would affect every program on the PC. This makes memory
+addresses in MM 2.0 easier to predict, a weaker defence against memory exploits; MM 1.4's Java runs that way anyway. The real
 fix is a corrected `OmicronxXDevices64.dll` from Omicron.
 
 ## Step 1: transmitted-light overview
@@ -100,7 +109,7 @@ fix is a corrected `OmicronxXDevices64.dll` from Omicron.
 `notebooks/01_transmitted_overview.ipynb`:
 
 1. Connect and check the loaded config.
-2. Switch to transmitted light (lasers off), crop the camera (default: 150 px removed at the top
+2. Switch to transmitted light (lasers blocked), crop the camera (default: 150 px removed at the top
    and at the bottom) and snap once to set exposure and LED.
 3. Calibrate the camera against the stage (once per objective/binning; a different crop is fine).
    Stage moves and image registration measure the pixel size, so it does not have to be known,

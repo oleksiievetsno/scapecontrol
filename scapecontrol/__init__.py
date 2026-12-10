@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from . import devices
+from .config import newest_config, read_config
 from .microscope import (as_list, check_config, connect, crop_camera, get_xy, lasers_off, move_xy, snap,
                          use_transmitted_light)
 from .overview import (CameraCalibration, Overview, acquire_overview, apply_pixel_size, calibrate_camera,
@@ -11,7 +12,7 @@ from .positions import pick_positions, points_to_stage, read_pos_file, save_pos_
 from .stitching import stitch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CONFIG_FILE = PROJECT_ROOT / "configs" / "SCAPE_mm2p0_v1.cfg"
+CONFIG_FILE = newest_config()   # configs/SCAPE_mm2p0_v<N>.cfg with the highest N
 CALIBRATION_DIR = PROJECT_ROOT / "calibration"
 DATA_DIR = PROJECT_ROOT / "data"
 
@@ -29,5 +30,5 @@ __all__ = [
     "snap", "use_transmitted_light", "CameraCalibration", "Overview", "acquire_overview",
     "apply_pixel_size", "calibrate_camera", "measure_shift", "plan_grid", "preview", "stitch_overview",
     "stitch", "pick_positions", "points_to_stage", "read_pos_file", "save_pos_file", "stage_to_points",
-    "latest_overview", "PROJECT_ROOT", "CONFIG_FILE", "CALIBRATION_DIR", "DATA_DIR",
+    "latest_overview", "newest_config", "read_config", "PROJECT_ROOT", "CONFIG_FILE", "CALIBRATION_DIR", "DATA_DIR",
 ]

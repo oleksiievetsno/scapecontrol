@@ -8,6 +8,7 @@ import time
 import numpy as np
 
 from . import devices as dev
+from .config import newest_config, read_config
 
 log = logging.getLogger(__name__)
 
@@ -15,8 +16,8 @@ log = logging.getLogger(__name__)
 def connect(port: int = 4827):
     """Connect to the running Micro-Manager 2.0 GUI.
 
-    Micro-Manager must be open with configs/SCAPE_mm2p0_v1.cfg loaded, and
-    Tools > Options > "Run server on port 4827" must be ticked.
+    Micro-Manager must be open with the newest configs/SCAPE_mm2p0_v<N>.cfg
+    loaded, and Tools > Options > "Run server on port 4827" must be ticked.
     """
     from pycromanager import Core  # imported here so the rest works without pycromanager
 
@@ -33,29 +34,44 @@ def as_list(vec) -> list:
 
 
 def check_config(core, required=dev.TRANSMITTED_DEVICES) -> None:
-    """Fail early, with a clear message, if the loaded configuration is not the SCAPE one."""
+    """Fail early, with a clear message, if Micro-Manager lacks what the scripts need.
+
+    Only warns when the loaded devices are not those of the newest config file
+    (e.g. an older version is loaded), as overviews still work then.
+    """
+    newest = newest_config()
+    name = newest.name if newest else "SCAPE_mm2p0_v<N>.cfg"
     loaded = set(as_list(core.get_loaded_devices()))
     missing = [d for d in required if d not in loaded]
     if missing:
         raise RuntimeError(
             f"Micro-Manager has no device(s) {missing}. "
-            "Load configs/SCAPE_mm2p0_v1.cfg (Devices > Load Hardware Configuration)."
+            f"Load configs/{name} (Devices > Load Hardware Configuration)."
         )
     presets = as_list(core.get_available_configs(dev.CAMERA_GROUP))
     if dev.TRANSMITTED_PRESET not in presets:
         raise RuntimeError(f"Config group '{dev.CAMERA_GROUP}' has no preset '{dev.TRANSMITTED_PRESET}'.")
-    log.info("Configuration OK: %d devices loaded", len(loaded))
+    absent = [d for d in read_config(newest).devices if d not in loaded] if newest else []
+    if absent:
+        log.warning("Is an older config loaded? Compared with %s, these devices are missing: %s", name, absent)
+    else:
+        log.info("Configuration OK: %d devices loaded (%s)", len(loaded), name)
 
 
 def lasers_off(core) -> None:
-    """Close the PLogic laser shutter and switch all of its TTL outputs off."""
+    """Block the lasers: close the PLogic laser shutter and switch all its TTL outputs off.
+
+    The lasers themselves keep their state (the config's System/Startup preset
+    switches them on), so this relies on them being set to follow the PLogic
+    trigger.
+    """
     core.set_shutter_open(dev.PLOGIC, False)
     core.set_property(dev.PLOGIC, "OutputChannel", dev.PLOGIC_ALL_OFF)
 
 
 def use_transmitted_light(core, exposure_ms: float = 20.0, led_intensity: int = 20,
                           crop_y_px: int = 0, crop_x_px: int = 0) -> tuple[int, int]:
-    """Thorlabs camera with the white LED as shutter; lasers off.
+    """Thorlabs camera with the white LED as shutter; lasers blocked (see lasers_off).
 
     Applies the Camera preset "TransmittedCam" (camera, and the white LED as
     shutter; the filter slider stays at SCAPE, the light path the Thorlabs camera
